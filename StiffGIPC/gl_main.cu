@@ -1063,6 +1063,47 @@ void set_case6()
     ipc.strainRate    = 1e6;
 }
 
+void set_case7()
+{
+    // Two links alignment scene — matches cuda-graph-qipc two_links.json exactly.
+    // No translation offset, no SimpleSceneImporter quirks.
+    linear_system_buff_scale = 1.0;
+
+    struct BodyDesc {
+        double position[3];
+        double rotation_deg[3]; // ZYX extrinsic Euler
+        bool is_fixed;
+    };
+
+    BodyDesc bodies[] = {
+        {{10.911920087683928, 18.299999999999997, 0.0}, {0.0, 0.0, -60.0}, true},
+        {{10.132497224277934, 17.85, 0.0},             {0.0, 90.0, -60.0}, false},
+    };
+
+    std::string mesh_path = assets_dir + "tetMesh/link.msh";
+
+    constexpr double PI = 3.14159265358979323846;
+    for (auto& b : bodies) {
+        Eigen::Vector3d rot_rad;
+        rot_rad << b.rotation_deg[0] * PI / 180.0,
+                   b.rotation_deg[1] * PI / 180.0,
+                   b.rotation_deg[2] * PI / 180.0;
+
+        Eigen::Matrix3d R =
+            (Eigen::AngleAxisd(rot_rad.z(), Eigen::Vector3d::UnitZ())
+             * Eigen::AngleAxisd(rot_rad.y(), Eigen::Vector3d::UnitY())
+             * Eigen::AngleAxisd(rot_rad.x(), Eigen::Vector3d::UnitX()))
+                .toRotationMatrix();
+
+        Eigen::Matrix4d transform = Eigen::Matrix4d::Identity();
+        transform.block<3, 3>(0, 0) = R;
+        transform.block<3, 1>(0, 3) = Eigen::Vector3d(b.position[0], b.position[1], b.position[2]);
+
+        auto boundary = b.is_fixed ? BodyBoundaryType::Fixed : BodyBoundaryType::Free;
+        tetMesh.load_tetrahedraMesh(mesh_path, transform, 1e8, gipc::BodyType::ABD, boundary);
+    }
+}
+
 void setMAS_partition()
 {
     tetMesh.partId_map_real.resize(tetMesh.part_offset * BANKSIZE, -1);
@@ -1097,7 +1138,7 @@ void initScene()
     std::filesystem::exists(metis_dir) || std::filesystem::create_directory(metis_dir);
     ipc.pcg_data.P_type = 1;
 
-    int scene_no = 4;
+    int scene_no = 7;
     //!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
     //!!!!!!!!!!!!!!!!ABD must be loaded before FEM!!!!!!!!!!!!!!!!!!
     //!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -1120,6 +1161,9 @@ void initScene()
             break;
         case 5:  //box pipe large scale and cloth
             set_case6();
+            break;
+        case 7:  // two_links alignment
+            set_case7();
             break;
     }
 
@@ -1744,9 +1788,21 @@ void SpecialKey(GLint key, GLint x, GLint y)
 
 int main(int argc, char** argv)
 {
-    glutInit(&argc, argv);
-    //glutInitDisplayMode(GLUT_DEPTH | GLUT_DOUBLE | GLUT_RGBA);
+#ifdef GIPC_HEADLESS
+    // Headless mode: skip all GLUT/OpenGL, run simulation directly
+    Init_CUDA();
+    LoadSettings();
+    ipc.build_gipc_system(d_tetMesh);
+    initScene();
 
+    int headless_frames = 25;
+    for (int f = 0; f < headless_frames; f++) {
+        ipc.IPC_Solver(d_tetMesh);
+        printf("Frame %d done\n", f);
+    }
+    return 0;
+#else
+    glutInit(&argc, argv);
     glutSetOption(GLUT_MULTISAMPLE, 16);
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGBA | GLUT_DEPTH | GLUT_MULTISAMPLE);
 
@@ -1758,16 +1814,10 @@ int main(int argc, char** argv)
 
     glDepthMask(GL_TRUE);
     glEnable(GL_DEPTH_TEST);
-
-
     glEnable(GL_MULTISAMPLE);
     glHint(GL_MULTISAMPLE_FILTER_HINT_NV, GL_NICEST);
 
-
     glutDisplayFunc(display);
-
-
-    //glutDisplayFunc(display_func);
     glutReshapeFunc(reshape_func);
     glutKeyboardFunc(keyboard_func);
     glutSpecialFunc(&SpecialKey);
@@ -1775,7 +1825,6 @@ int main(int argc, char** argv)
     glutMotionFunc(motion_func);
     glutIdleFunc(idle_func);
 
-
     glutMainLoop();
-    //return 0;
+#endif
 }
