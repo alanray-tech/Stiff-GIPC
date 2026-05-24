@@ -22,11 +22,14 @@
 #include <gipc/statistics.h>
 #include <gipc_path.h>
 #include <gipc/utils/timer.h>
+#include "align_harness.h"
 
 #include <muda/cub/device/device_radix_sort.h>
 using namespace Eigen;
 #define RANK 2
 #define NEWF
+
+int gipc_newton_k = 0;
 
 template <typename Scalar, int size>
 __device__ __host__ void makePDGeneral(Eigen::Matrix<Scalar, size, size>& symMtr)
@@ -9064,7 +9067,6 @@ double GIPC::InjectiveStepSize(double slackness, double errorRate, double* mqueu
 
 void GIPC::buildCP()
 {
-
     CUDA_SAFE_CALL(cudaMemset(_cpNum, 0, 5 * sizeof(uint32_t)));
     CUDA_SAFE_CALL(cudaMemset(_gpNum, 0, sizeof(uint32_t)));
     //CUDA_SAFE_CALL(cudaDeviceSynchronize());
@@ -10138,6 +10140,100 @@ float GIPC::computeGradientAndHessian(device_TetraData& TetMesh)
             h_cpNum[4] * M12_Off + h_cpNum[3] * M9_Off + h_cpNum[2] * M6_Off;
     }
 
+    // Dump per-vertex contact gradient for alignment
+    {
+        extern int total_Frames;
+        extern int gipc_newton_k;
+        if(total_Frames >= 19 && h_cpNum[0] > 0)
+        {
+            printf("[GIPC-KAPPA] frame=%d newton=%d Kappa=%.15e dHat=%.15e cpNum=%d\n",
+                   total_Frames, gipc_newton_k, Kappa, dHat, h_cpNum[0]);
+        }
+        if(total_Frames >= 19 && h_cpNum[0] > 0)
+        {
+            CUDA_SAFE_CALL(cudaDeviceSynchronize());
+            int n_abd_pts = (int)abd_fem_count_info.abd_point_num;
+            int abd_pt_off = (int)abd_fem_count_info.abd_point_offset;
+            std::vector<double3> h_cg(n_abd_pts);
+            CUDA_SAFE_CALL(cudaMemcpy(h_cg.data(), contact_grads + abd_pt_off,
+                n_abd_pts * sizeof(double3), cudaMemcpyDeviceToHost));
+            char fname[256];
+            snprintf(fname, sizeof(fname), "gipc_contact_grad_f%d_n%d.bin",
+                     total_Frames, gipc_newton_k);
+            FILE* f = fopen(fname, "wb");
+            if(f) {
+                fwrite(h_cg.data(), sizeof(double3), n_abd_pts, f);
+                fclose(f);
+            }
+            double sum = 0;
+            for(int i = 0; i < n_abd_pts; ++i)
+                sum += h_cg[i].x + h_cg[i].y + h_cg[i].z;
+            printf("[GIPC-CONTACT-GRAD] frame=%d newton=%d n_abd_pts=%d sum=%.15e -> %s\n",
+                   total_Frames, gipc_newton_k, n_abd_pts, sum, fname);
+        }
+        if(total_Frames == 19 && gipc_newton_k == 1 && h_cpNum[0] > 0)
+        {
+            CUDA_SAFE_CALL(cudaDeviceSynchronize());
+            int n_pairs = h_cpNum[0];
+            std::vector<int4> h_pairs(n_pairs);
+            CUDA_SAFE_CALL(cudaMemcpy(h_pairs.data(), _collisonPairs,
+                n_pairs * sizeof(int4), cudaMemcpyDeviceToHost));
+            printf("[GIPC-PAIRS] frame=19 newton=1 n_pairs=%d\n", n_pairs);
+            for(int i = 0; i < n_pairs; ++i)
+            {
+                int4 m = h_pairs[i];
+                if(m.x >= 0)
+                {
+                    if(m.w >= 0)
+                    {
+                        printf("[GIPC-PAIR %d] TYPE=EE v=(%d,%d,%d,%d)\n", i, m.x, m.y, m.z, m.w);
+                    }
+                    else
+                    {
+                        int w = -m.w - 1;
+                        printf("[GIPC-PAIR %d] TYPE=EE-MOLL v=(%d,%d,%d,%d)\n", i, m.x, m.y, m.z, w);
+                    }
+                }
+                else
+                {
+                    int v0 = -m.x - 1;
+                    if(m.z < 0)
+                    {
+                        if(m.y < 0)
+                        {
+                            int v1 = -m.y - 1;
+                            printf("[GIPC-PAIR %d] TYPE=PP-MOLL point0=%d point1=%d\n", i, v0, v1);
+                        }
+                        else
+                        {
+                            printf("[GIPC-PAIR %d] TYPE=PP point0=%d point1=%d\n", i, v0, m.y);
+                        }
+                    }
+                    else if(m.w < 0)
+                    {
+                        if(m.y < 0)
+                        {
+                            int ey = -m.y - 1;
+                            int ew = -m.w - 1;
+                            printf("[GIPC-PAIR %d] TYPE=PE-MOLL point=%d edge=(%d,%d) extra=%d\n",
+                                   i, v0, ey, m.z, ew);
+                        }
+                        else
+                        {
+                            printf("[GIPC-PAIR %d] TYPE=PE point=%d edge=(%d,%d)\n",
+                                   i, v0, m.y, m.z);
+                        }
+                    }
+                    else
+                    {
+                        printf("[GIPC-PAIR %d] TYPE=PT point=%d tri=(%d,%d,%d)\n",
+                               i, v0, m.y, m.z, m.w);
+                    }
+                }
+            }
+        }
+    }
+
     float time00 = 0;
 
 #ifdef USE_FRICTION
@@ -10846,6 +10942,7 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
     double totalTimeStep = 0;
     for(; k < iterCap; ++k)
     {
+        gipc_newton_k = k;
         stats_at_current_frame["newton"].push_back(gipc::Json::object());
 
         totalCollisionPairs += h_cpNum[0];
@@ -10864,11 +10961,221 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         cudaEventRecord(start);
         timemakePd += computeGradientAndHessian(TetMesh);
 
+        {
+            extern int total_Frames;
+            double E = computeEnergy(TetMesh);
+            printf("[GIPC-E0] frame=%d newton=%d cpNum=%d E=%.15e\n",
+                   total_Frames, k, h_cpNum[0], E);
+
+            // Dump per-pair MMCVIDI encoding + d2/energy for alignment
+            if(total_Frames >= 19 && total_Frames <= 25 && h_cpNum[0] > 0)
+            {
+                std::vector<int4> h_pairs(h_cpNum[0]);
+                CUDA_SAFE_CALL(cudaMemcpy(h_pairs.data(), _collisonPairs,
+                    h_cpNum[0] * sizeof(int4), cudaMemcpyDeviceToHost));
+
+                std::vector<double3> h_verts(vertexNum);
+                CUDA_SAFE_CALL(cudaMemcpy(h_verts.data(), _vertexes,
+                    vertexNum * sizeof(double3), cudaMemcpyDeviceToHost));
+
+                std::vector<double3> h_rest_verts(vertexNum);
+                CUDA_SAFE_CALL(cudaMemcpy(h_rest_verts.data(), _rest_vertexes,
+                    vertexNum * sizeof(double3), cudaMemcpyDeviceToHost));
+
+                auto sq = [](double3 a) { return a.x*a.x + a.y*a.y + a.z*a.z; };
+                auto sub = [](double3 a, double3 b) -> double3 { return {a.x-b.x, a.y-b.y, a.z-b.z}; };
+                auto cross = [](double3 a, double3 b) -> double3 {
+                    return {a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x};
+                };
+                auto dot = [](double3 a, double3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; };
+
+                auto d2_pp = [&](int i, int j) {
+                    return sq(sub(h_verts[i], h_verts[j]));
+                };
+                auto d2_pe = [&](int i, int j, int kk) {
+                    auto c = cross(sub(h_verts[j], h_verts[i]), sub(h_verts[kk], h_verts[i]));
+                    return sq(c) / sq(sub(h_verts[kk], h_verts[j]));
+                };
+                auto d2_pt = [&](int i, int j, int kk, int l) {
+                    auto b = cross(sub(h_verts[kk], h_verts[j]), sub(h_verts[l], h_verts[j]));
+                    double aTb = dot(sub(h_verts[i], h_verts[j]), b);
+                    return aTb * aTb / sq(b);
+                };
+                auto d2_ee = [&](int i, int j, int kk, int l) {
+                    auto b = cross(sub(h_verts[j], h_verts[i]), sub(h_verts[l], h_verts[kk]));
+                    double aTb = dot(sub(h_verts[kk], h_verts[i]), b);
+                    return aTb * aTb / sq(b);
+                };
+                auto barrier_energy = [](double d2, double dHat2, double kap) {
+                    double s = d2 / dHat2;
+                    return -kap * dHat2 * (s - 1.0) * log(s);
+                };
+
+                for(uint32_t pi = 0; pi < h_cpNum[0]; ++pi)
+                {
+                    int4 m = h_pairs[pi];
+                    const char* ptype = "??";
+                    int sv0 = -1, sv1 = -1, sv2 = -1, sv3 = -1;
+                    double d2 = -1.0;
+                    if(m.x >= 0)
+                    {
+                        sv0 = m.x; sv1 = m.y; sv2 = m.z;
+                        if(m.w >= 0)
+                        {
+                            ptype = "EE";
+                            sv3 = m.w;
+                            d2 = d2_ee(sv0, sv1, sv2, sv3);
+                        }
+                        else
+                        {
+                            ptype = "EE-MOLL";
+                            sv3 = -m.w - 1;
+                            d2 = d2_ee(sv0, sv1, sv2, sv3);
+                        }
+                    }
+                    else
+                    {
+                        int v0I = -m.x - 1;
+                        if(m.z < 0)
+                        {
+                            if(m.y < 0) {
+                                ptype = "PP-MOLL";
+                                sv0 = v0I; sv1 = -m.y - 1;
+                            } else {
+                                ptype = "PP";
+                                sv0 = v0I; sv1 = m.y;
+                            }
+                            d2 = d2_pp(sv0, sv1);
+                        }
+                        else if(m.w < 0 && m.z >= 0 && m.y >= 0)
+                        {
+                            ptype = "PE";
+                            sv0 = v0I; sv1 = m.y; sv2 = m.z;
+                            d2 = d2_pe(sv0, sv1, sv2);
+                        }
+                        else
+                        {
+                            ptype = "PT";
+                            sv0 = v0I; sv1 = m.y; sv2 = m.z; sv3 = m.w;
+                            d2 = d2_pt(sv0, sv1, sv2, sv3);
+                        }
+                    }
+                    double be = barrier_energy(d2, dHat, Kappa);
+                    printf("[GIPC-CPAIR] f=%d n=%d i=%d type=%s verts=(%d,%d,%d,%d) d2=%.15e energy=%.15e\n",
+                           total_Frames, k, pi, ptype, sv0, sv1, sv2, sv3, d2, be);
+                }
+
+                // Dump collision pairs as binary for QIPC alignment (Option B)
+                {
+                    char fname[256];
+                    snprintf(fname, sizeof(fname), "gipc_collision_pairs_f%d_n%d.bin",
+                             total_Frames, k);
+                    FILE* fp = fopen(fname, "wb");
+                    if(fp) {
+                        uint32_t n = h_cpNum[0];
+                        fwrite(&n, sizeof(uint32_t), 1, fp);
+                        fwrite(h_pairs.data(), sizeof(int4), n, fp);
+                        fclose(fp);
+                    }
+                    printf("[GIPC-DUMP-PAIRS] frame=%d newton=%d n_pairs=%d -> %s\n",
+                           total_Frames, k, h_cpNum[0], fname);
+                }
+            }
+
+            // Dump full triplet matrix to mtx file for target frames
+            if(total_Frames <= 2 || (total_Frames >= 17 && total_Frames <= 20))
+            {
+                int n_triplets = gipc_global_triplet.h_unique_key_number;
+                int dof = abd_fem_count_info.abd_body_num * 12;
+                std::vector<Eigen::Matrix3d> h_vals(n_triplets);
+                std::vector<int> h_rows(n_triplets), h_cols(n_triplets);
+                CUDA_SAFE_CALL(cudaMemcpy(h_vals.data(), gipc_global_triplet.block_values(),
+                    n_triplets * sizeof(Eigen::Matrix3d), cudaMemcpyDeviceToHost));
+                CUDA_SAFE_CALL(cudaMemcpy(h_rows.data(), gipc_global_triplet.block_row_indices(),
+                    n_triplets * sizeof(int), cudaMemcpyDeviceToHost));
+                CUDA_SAFE_CALL(cudaMemcpy(h_cols.data(), gipc_global_triplet.block_col_indices(),
+                    n_triplets * sizeof(int), cudaMemcpyDeviceToHost));
+                char fname[256];
+                snprintf(fname, sizeof(fname), "gipc_hessian_f%d_n%d.mtx", total_Frames, k);
+                FILE* f = fopen(fname, "w");
+                if(f) {
+                    fprintf(f, "%%%%MatrixMarket matrix coordinate real general\n");
+                    fprintf(f, "%d %d %d\n", dof, dof, n_triplets * 9);
+                    for(int t = 0; t < n_triplets; ++t)
+                        for(int ii = 0; ii < 3; ++ii)
+                            for(int jj = 0; jj < 3; ++jj)
+                                fprintf(f, "%d %d %.15e\n",
+                                        h_rows[t]*3+ii+1, h_cols[t]*3+jj+1, h_vals[t](ii,jj));
+                    fclose(f);
+                }
+                snprintf(fname, sizeof(fname), "gipc_gradient_f%d_n%d.txt", total_Frames, k);
+                auto& sg = m_abd_system->system_gradient;
+                std::vector<double> h_grad(sg.size());
+                CUDA_SAFE_CALL(cudaMemcpy(h_grad.data(), sg.buffer_view().data(),
+                    sg.size() * sizeof(double), cudaMemcpyDeviceToHost));
+                FILE* fg = fopen(fname, "w");
+                if(fg) {
+                    for(size_t gi = 0; gi < h_grad.size(); ++gi)
+                        fprintf(fg, "%.15e\n", h_grad[gi]);
+                    fclose(fg);
+                }
+                printf("[GIPC] Wrote hessian+gradient f%d_n%d (%d triplets)\n", total_Frames, k, n_triplets);
+            }
+
+            // Dump body-level Hessian diagonal block for body 1
+            {
+                auto& bh = m_abd_system->abd_body_hessian;
+                int n_abd = abd_fem_count_info.abd_body_num;
+                if(n_abd > 1)
+                {
+                    double h_vals[144];
+                    CUDA_SAFE_CALL(cudaMemcpy(h_vals, (double*)(bh.data() + 1),
+                        144 * sizeof(double), cudaMemcpyDeviceToHost));
+                    double hsum = 0;
+                    for(int i = 0; i < 144; ++i) hsum += h_vals[i];
+                    printf("[GIPC-HDIAG] frame=%d newton=%d body=1 sum=%.15e\n",
+                           total_Frames, k, hsum);
+                    // Column-major layout: M[r,c] = h_vals[c*12+r]
+                    for(int r = 0; r < 12; ++r)
+                        printf("[GIPC-HROW] f=%d n=%d b=1 r=%d (%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e,%.10e)\n",
+                               total_Frames, k, r,
+                               h_vals[0*12+r],h_vals[1*12+r],h_vals[2*12+r],h_vals[3*12+r],
+                               h_vals[4*12+r],h_vals[5*12+r],h_vals[6*12+r],h_vals[7*12+r],
+                               h_vals[8*12+r],h_vals[9*12+r],h_vals[10*12+r],h_vals[11*12+r]);
+                }
+            }
+
+            // Dump body-level gradient (system_gradient = J^T * g)
+            auto& sg = m_abd_system->system_gradient;
+            int n_abd_bodies = abd_fem_count_info.abd_body_num;
+            if(n_abd_bodies > 0)
+            {
+                std::vector<double> h_grad(sg.size());
+                CUDA_SAFE_CALL(cudaMemcpy(h_grad.data(),
+                    sg.buffer_view().data(),
+                    sg.size() * sizeof(double), cudaMemcpyDeviceToHost));
+                for(int b = 0; b < n_abd_bodies && b < 2; ++b)
+                    printf("[GIPC-RHS] frame=%d newton=%d body=%d rhs=("
+                           "%.15e,%.15e,%.15e,%.15e,%.15e,%.15e,"
+                           "%.15e,%.15e,%.15e,%.15e,%.15e,%.15e)\n",
+                           total_Frames, k, b,
+                           h_grad[b*12+0], h_grad[b*12+1], h_grad[b*12+2],
+                           h_grad[b*12+3], h_grad[b*12+4], h_grad[b*12+5],
+                           h_grad[b*12+6], h_grad[b*12+7], h_grad[b*12+8],
+                           h_grad[b*12+9], h_grad[b*12+10], h_grad[b*12+11]);
+            }
+        }
 
         double distToOpt_PN = calcMinMovement(_moveDir, pcg_data.squeue, vertexNum);
 
-        bool gradVanish = (distToOpt_PN < sqrt(Newton_solver_threshold * Newton_solver_threshold
-                                               * bboxDiagSize2 * IPC_dt * IPC_dt));
+        double newton_tol = sqrt(Newton_solver_threshold * Newton_solver_threshold
+                                * bboxDiagSize2 * IPC_dt * IPC_dt);
+        bool gradVanish = (distToOpt_PN < newton_tol);
+        {
+            extern int total_Frames;
+            printf("[GIPC-CONV] f=%d k=%d distToOpt=%.15e tol=%.15e bboxDiag2=%.15e vanish=%d\n",
+                   total_Frames, k, distToOpt_PN, newton_tol, bboxDiagSize2, (int)gradVanish);
+        }
 
         //double distToOpt_PN = calcMinMovement(TetMesh.totalForce, pcg_data.squeue, vertexNum);
         //printf("disToopt:  %f        %f\n",
@@ -10885,9 +11192,71 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         {
             break;
         }
+
+        // --- ALIGNMENT: limit Newton iterations at target frame ---
+        {
+            extern int total_Frames;
+            constexpr int ALIGN_TARGET_FRAME = 19;
+            constexpr int ALIGN_MAX_NEWTON   = 0;  // 0 = no limit (full-frame convergence)
+            if(ALIGN_MAX_NEWTON > 0 && total_Frames == ALIGN_TARGET_FRAME && k + 1 >= ALIGN_MAX_NEWTON)
+            {
+                printf("[GIPC-ALIGN] frame=%d stopping after %d Newton iteration(s)\n",
+                       total_Frames, k + 1);
+                break;
+            }
+        }
+
         cudaEventRecord(end0);
 
+        // Dump ABD preconditioner info
+        {
+            extern int total_Frames;
+            printf("[GIPC-TRIPLET] frame=%d newton=%d abd_abd_start=%d abd_abd_num=%d global_offset=%d total_unique=%d\n",
+                   total_Frames, k,
+                   gipc_global_triplet.h_abd_abd_contact_start_id,
+                   gipc_global_triplet.abd_abd_contact_num,
+                   gipc_global_triplet.global_collision_triplet_offset,
+                   gipc_global_triplet.h_unique_key_number);
+        }
+        if(h_cpNum[0] > 0)
+        {
+            extern int total_Frames;
+            auto& prec = m_abd_system->abd_system_diag_preconditioner;
+            int n_abd = abd_fem_count_info.abd_body_num;
+            if(n_abd > 1)
+            {
+                Eigen::Matrix<double, 12, 12> h_inv;
+                CUDA_SAFE_CALL(cudaMemcpy(h_inv.data(),
+                    ((double*)prec.data()) + 144,
+                    144 * sizeof(double), cudaMemcpyDeviceToHost));
+                double inv_sum = h_inv.sum();
+                printf("[GIPC-PREC] frame=%d newton=%d body=1 inv_sum=%.15e diag=(%.15e,%.15e,%.15e,%.15e)\n",
+                       total_Frames, k, inv_sum,
+                       h_inv(0,0), h_inv(1,1), h_inv(2,2), h_inv(3,3));
+            }
+        }
+
         auto cg_count = calculateMovingDirection(TetMesh, h_cpNum[0], pcg_data.P_type);
+
+        // Dump body-level dq after PCG solve
+        if(h_cpNum[0] > 0)
+        {
+            extern int total_Frames;
+            auto& dq_buf = m_abd_sim_data->device.body_id_to_dq;
+            int n_abd = abd_fem_count_info.abd_body_num;
+            std::vector<Eigen::Matrix<double, 12, 1>> h_dq(n_abd);
+            CUDA_SAFE_CALL(cudaMemcpy(h_dq.data(), dq_buf.data(),
+                n_abd * 12 * sizeof(double), cudaMemcpyDeviceToHost));
+            for(int b = 0; b < n_abd && b < 2; ++b)
+                printf("[GIPC-DQ] frame=%d newton=%d body=%d dq=("
+                       "%.15e,%.15e,%.15e,%.15e,%.15e,%.15e,"
+                       "%.15e,%.15e,%.15e,%.15e,%.15e,%.15e)\n",
+                       total_Frames, k, b,
+                       h_dq[b](0), h_dq[b](1), h_dq[b](2),
+                       h_dq[b](3), h_dq[b](4), h_dq[b](5),
+                       h_dq[b](6), h_dq[b](7), h_dq[b](8),
+                       h_dq[b](9), h_dq[b](10), h_dq[b](11));
+        }
         //std::cout << "[" << k << "]"
         //          << "cg_count = " << cg_count << std::endl;
         total_Cg_count += cg_count;
@@ -10900,34 +11269,79 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         alpha = std::min(
             alpha, self_largestFeasibleStepSize(slackness_m, pcg_data.squeue, h_cpNum[0]));
         double temp_alpha = alpha;
-        double alpha_CFL  = alpha;
+        double alpha_CFL  = 1e10;  // CFL disabled for alignment
 
         double ccd_size = 1.0;
         //#ifdef USE_FRICTION
         //        ccd_size = 0.6;
         //#endif
 
-        buildBVH_FULLCCD(temp_alpha);
-        buildFullCP(temp_alpha);
-        if(h_ccd_cpNum > 0)
+        // Dump x and dx for alignment with QIPC.
+        // _moveDir is the PCG search direction = -dq, so negate to get dx.
         {
-            double maxSpeed = cfl_largestSpeed(pcg_data.squeue);
-            alpha_CFL       = sqrt(dHat) / maxSpeed * 0.5;
-            alpha           = std::min(alpha, alpha_CFL);
-            if(temp_alpha > 2 * alpha_CFL)
+            extern int total_Frames;
+            std::vector<double3> h_x(vertexNum), h_md(vertexNum);
+            CUDA_SAFE_CALL(cudaMemcpy(h_x.data(), _vertexes, vertexNum * sizeof(double3), cudaMemcpyDeviceToHost));
+            CUDA_SAFE_CALL(cudaMemcpy(h_md.data(), _moveDir, vertexNum * sizeof(double3), cudaMemcpyDeviceToHost));
+            double sum_x = 0, sum_dx = 0;
+            for(uint32_t i = 0; i < vertexNum; ++i)
             {
-                /*buildBVH_FULLCCD(temp_alpha);
-                buildFullCP(temp_alpha);*/
-                alpha =
-                    std::min(temp_alpha,
-                             self_largestFeasibleStepSize(slackness_m, pcg_data.squeue, h_ccd_cpNum)
-                                 * ccd_size);
-                alpha = std::max(alpha, alpha_CFL);
+                sum_x += h_x[i].x + h_x[i].y + h_x[i].z;
+                sum_dx += -(h_md[i].x + h_md[i].y + h_md[i].z);
+            }
+            printf("[GIPC-XDXD] frame=%d newton=%d nv=%d sum_x=%.15e sum_dx=%.15e\n",
+                   total_Frames, k, vertexNum, sum_x, sum_dx);
+            for(int i = 0; i < 3 && i < (int)vertexNum; ++i)
+                printf("[GIPC-XDXD] v[%d] x=(%.15e,%.15e,%.15e) dx=(%.15e,%.15e,%.15e)\n",
+                       i, h_x[i].x, h_x[i].y, h_x[i].z,
+                       -h_md[i].x, -h_md[i].y, -h_md[i].z);
+        }
+
+        // Auto-export surface data as .npy when workspace is configured
+        {
+            extern int  total_Frames;
+            extern char g_align_workspace[512];
+            extern int  g_align_export_frame;
+            extern int  g_align_export_newton;
+            if(g_align_workspace[0] != '\0' &&
+               total_Frames == g_align_export_frame &&
+               k == g_align_export_newton)
+            {
+                align_export_surface_data(
+                    g_align_workspace,
+                    _vertexes, _rest_vertexes,
+                    _faces, _edges, _surfVerts,
+                    bvh_f._bodyId, _moveDir,
+                    vertexNum, surface_Num, edge_Num, surf_vertexNum);
             }
         }
 
+        buildBVH_FULLCCD(temp_alpha);
+        buildFullCP(temp_alpha);
+        {
+            extern int total_Frames;
+            printf("[GIPC-PAIRS] frame=%d newton=%d cpNum=%d ccd_cpNum=%d "
+                   "h_cpNum=[%d,%d,%d,%d,%d] temp_alpha=%.15e\n",
+                   total_Frames, k, h_cpNum[0], h_ccd_cpNum,
+                   h_cpNum[0], h_cpNum[1], h_cpNum[2], h_cpNum[3], h_cpNum[4],
+                   temp_alpha);
+        }
+        // CFL speed clamp disabled; full swept CCD retained.
+        if(h_ccd_cpNum > 0)
+        {
+            alpha =
+                std::min(alpha,
+                         self_largestFeasibleStepSize(slackness_m, pcg_data.squeue, h_ccd_cpNum)
+                             * ccd_size);
+        }
+
         cudaEventRecord(end2);
-        //printf("alpha:  %f\n", alpha);
+
+        {
+            extern int total_Frames;
+            printf("[GIPC-ALPHA] frame=%d newton=%d alpha=%.15e alpha_CFL=%.15e temp_alpha=%.15e\n",
+                   total_Frames, k, alpha, alpha_CFL, temp_alpha);
+        }
 
         bool isStop = lineSearch(TetMesh, alpha, alpha_CFL);
 
@@ -10935,6 +11349,49 @@ int              GIPC::solve_subIP(device_TetraData& TetMesh,
         postLineSearch(TetMesh, alpha);
         //computeGradientAndHessian(TetMesh);
         cudaEventRecord(end4);
+
+        // Dump state after k=0 at target frame (before k=1 where contacts appear)
+        // Includes q_tilde so QIPC can start mid-Newton with correct elastic reference
+        {
+            extern int total_Frames;
+            constexpr int ALIGN_DUMP_FRAME = 19;
+            constexpr int ALIGN_DUMP_NEWTON = 0;
+            if(total_Frames == ALIGN_DUMP_FRAME && k == ALIGN_DUMP_NEWTON)
+            {
+                CUDA_SAFE_CALL(cudaDeviceSynchronize());
+                auto& abd = m_abd_sim_data->device;
+                int n_abd = abd_fem_count_info.abd_body_num;
+                std::vector<gipc::Vector12> h_q(n_abd), h_qv(n_abd), h_qprev(n_abd), h_qtilde(n_abd);
+                CUDA_SAFE_CALL(cudaMemcpy(h_q.data(), abd.body_id_to_q.data(),
+                    n_abd * sizeof(gipc::Vector12), cudaMemcpyDeviceToHost));
+                CUDA_SAFE_CALL(cudaMemcpy(h_qv.data(), abd.body_id_to_q_v.data(),
+                    n_abd * sizeof(gipc::Vector12), cudaMemcpyDeviceToHost));
+                CUDA_SAFE_CALL(cudaMemcpy(h_qprev.data(), abd.body_id_to_q_prev.data(),
+                    n_abd * sizeof(gipc::Vector12), cudaMemcpyDeviceToHost));
+                CUDA_SAFE_CALL(cudaMemcpy(h_qtilde.data(), abd.body_id_to_q_tilde.data(),
+                    n_abd * sizeof(gipc::Vector12), cudaMemcpyDeviceToHost));
+
+                char fname[256];
+                snprintf(fname, sizeof(fname), "gipc_state_f%d_after_k%d.bin",
+                         total_Frames, ALIGN_DUMP_NEWTON);
+                FILE* fp = fopen(fname, "wb");
+                if(fp) {
+                    fwrite(h_q.data(), sizeof(double), n_abd * 12, fp);
+                    fwrite(h_qv.data(), sizeof(double), n_abd * 12, fp);
+                    fwrite(h_qprev.data(), sizeof(double), n_abd * 12, fp);
+                    fwrite(h_qtilde.data(), sizeof(double), n_abd * 12, fp);
+                    fclose(fp);
+                }
+                printf("[GIPC-DUMP-MID] frame=%d after_k=%d -> %s (with q_tilde)\n",
+                       total_Frames, ALIGN_DUMP_NEWTON, fname);
+                for(int b = 0; b < n_abd && b < 2; ++b) {
+                    printf("[GIPC-DUMP-MID] body=%d q=(%.15e,%.15e,%.15e,...)\n",
+                           b, h_q[b](0), h_q[b](1), h_q[b](2));
+                    printf("[GIPC-DUMP-MID] body=%d q_tilde=(%.15e,%.15e,%.15e,...)\n",
+                           b, h_qtilde[b](0), h_qtilde[b](1), h_qtilde[b](2));
+                }
+            }
+        }
 
         CUDA_SAFE_CALL(cudaDeviceSynchronize());
         float time00, time11, time22, time33, time44;
@@ -11040,6 +11497,11 @@ double ttime2           = 0;
 double ttime3           = 0;
 double ttime4           = 0;
 bool   isUpdateBoundary = false;
+
+// Alignment workspace: set via --workspace CLI arg in normal headless mode
+char g_align_workspace[512] = "";
+int  g_align_export_frame   = -1;
+int  g_align_export_newton  = -1;
 void   GIPC::IPC_Solver(device_TetraData& TetMesh)
 {
     //double animation_fullRate = 0;
@@ -11096,6 +11558,104 @@ void   GIPC::IPC_Solver(device_TetraData& TetMesh)
 
         buildCP();
         printf("boundary alpha: %f\n  finished a step\n", alpha);
+    }
+
+    // --- ALIGNMENT: comprehensive dump at start of target frames ---
+    {
+        if(total_Frames >= 19 && total_Frames <= 24)
+        {
+            CUDA_SAFE_CALL(cudaDeviceSynchronize());
+            auto& abd = m_abd_sim_data->device;
+            int n_abd = abd_fem_count_info.abd_body_num;
+            int n_abd_pts = (int)abd_fem_count_info.abd_point_num;
+            int abd_pt_off = (int)abd_fem_count_info.abd_point_offset;
+
+            // 1) Body state: q, q_v, q_prev, q_tilde
+            std::vector<gipc::Vector12> h_q(n_abd), h_qv(n_abd), h_qprev(n_abd), h_qtilde(n_abd);
+            CUDA_SAFE_CALL(cudaMemcpy(h_q.data(), abd.body_id_to_q.data(),
+                n_abd * sizeof(gipc::Vector12), cudaMemcpyDeviceToHost));
+            CUDA_SAFE_CALL(cudaMemcpy(h_qv.data(), abd.body_id_to_q_v.data(),
+                n_abd * sizeof(gipc::Vector12), cudaMemcpyDeviceToHost));
+            CUDA_SAFE_CALL(cudaMemcpy(h_qprev.data(), abd.body_id_to_q_prev.data(),
+                n_abd * sizeof(gipc::Vector12), cudaMemcpyDeviceToHost));
+            CUDA_SAFE_CALL(cudaMemcpy(h_qtilde.data(), abd.body_id_to_q_tilde.data(),
+                n_abd * sizeof(gipc::Vector12), cudaMemcpyDeviceToHost));
+
+            {
+                char fname[256];
+                snprintf(fname, sizeof(fname), "gipc_state_f%d.bin", total_Frames);
+                FILE* fp = fopen(fname, "wb");
+                if(fp) {
+                    fwrite(h_q.data(), sizeof(double), n_abd * 12, fp);
+                    fwrite(h_qv.data(), sizeof(double), n_abd * 12, fp);
+                    fwrite(h_qprev.data(), sizeof(double), n_abd * 12, fp);
+                    fwrite(h_qtilde.data(), sizeof(double), n_abd * 12, fp);
+                    fclose(fp);
+                }
+                printf("[GIPC-DUMP] frame=%d n_bodies=%d -> %s (q,q_v,q_prev,q_tilde)\n",
+                       total_Frames, n_abd, fname);
+                for(int b = 0; b < n_abd && b < 2; ++b) {
+                    printf("[GIPC-DUMP] body=%d q=(%.15e,%.15e,%.15e,...)\n",
+                           b, h_q[b](0), h_q[b](1), h_q[b](2));
+                    printf("[GIPC-DUMP] body=%d q_v=(%.15e,%.15e,%.15e,...)\n",
+                           b, h_qv[b](0), h_qv[b](1), h_qv[b](2));
+                    printf("[GIPC-DUMP] body=%d q_tilde=(%.15e,%.15e,%.15e,...)\n",
+                           b, h_qtilde[b](0), h_qtilde[b](1), h_qtilde[b](2));
+                }
+            }
+
+            // 2) ABD x_bar (from Jacobian, NOT from _rest_vertexes)
+            {
+                std::vector<gipc::ABDJacobi> h_J(n_abd_pts);
+                CUDA_SAFE_CALL(cudaMemcpy(h_J.data(), abd.unique_point_id_to_J.data(),
+                    n_abd_pts * sizeof(gipc::ABDJacobi), cudaMemcpyDeviceToHost));
+                std::vector<double> h_xbar(n_abd_pts * 3);
+                double sum_xyz = 0.0;
+                for(int i = 0; i < n_abd_pts; ++i) {
+                    auto xb = h_J[i].x_bar();
+                    h_xbar[i*3+0] = xb(0);
+                    h_xbar[i*3+1] = xb(1);
+                    h_xbar[i*3+2] = xb(2);
+                    sum_xyz += xb(0) + xb(1) + xb(2);
+                }
+                FILE* f = fopen("gipc_abd_xbar.bin", "wb");
+                if(f) { fwrite(h_xbar.data(), sizeof(double), n_abd_pts * 3, f); fclose(f); }
+                printf("[GIPC-DUMP] abd_xbar (from Jacobian): %d verts, sum=%.15e\n",
+                       n_abd_pts, sum_xyz);
+                for(int i = 0; i < 3 && i < n_abd_pts; ++i)
+                    printf("[GIPC-DUMP] xbar[%d]=(%.15e, %.15e, %.15e)\n",
+                           i, h_xbar[i*3], h_xbar[i*3+1], h_xbar[i*3+2]);
+            }
+
+            // 3) Body ID per vertex
+            {
+                std::vector<int> h_bid(vertexNum);
+                CUDA_SAFE_CALL(cudaMemcpy(h_bid.data(), TetMesh.point_id_to_body_id,
+                    vertexNum * sizeof(int), cudaMemcpyDeviceToHost));
+                FILE* f = fopen("gipc_body_id.bin", "wb");
+                if(f) { fwrite(h_bid.data(), sizeof(int), vertexNum, f); fclose(f); }
+                printf("[GIPC-DUMP] body_id: %d verts, first=[%d,%d,%d], last=[%d,%d,%d]\n",
+                       vertexNum, h_bid[0], h_bid[1], h_bid[2],
+                       h_bid[vertexNum-3], h_bid[vertexNum-2], h_bid[vertexNum-1]);
+            }
+
+            // 4) Current vertex positions (to verify x = A*x_bar + t)
+            {
+                std::vector<double3> h_verts(vertexNum);
+                CUDA_SAFE_CALL(cudaMemcpy(h_verts.data(), _vertexes,
+                    vertexNum * sizeof(double3), cudaMemcpyDeviceToHost));
+                double sum_x = 0.0;
+                for(int i = 0; i < vertexNum; ++i)
+                    sum_x += h_verts[i].x + h_verts[i].y + h_verts[i].z;
+                char vfname[256];
+                snprintf(vfname, sizeof(vfname), "gipc_vertexes_f%d.bin", total_Frames);
+                FILE* f = fopen(vfname, "wb");
+                if(f) { fwrite(h_verts.data(), sizeof(double3), vertexNum, f); fclose(f); }
+                printf("[GIPC-DUMP] vertexes: %d verts, sum_x=%.15e\n", vertexNum, sum_x);
+            }
+
+            printf("[GIPC-DUMP] abd_point_offset=%d abd_point_num=%d\n", abd_pt_off, n_abd_pts);
+        }
     }
 
     TetMesh.update_soft_constraint_target_position(total_Frames + 1, IPC_dt);

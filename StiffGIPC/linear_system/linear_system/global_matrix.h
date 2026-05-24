@@ -166,11 +166,11 @@ class GIPCTripletMatrix
     int global_external_max_capcity     = 0;
     int global_internal_capcity         = 0;
 
-    int* d_abd_abd_contact_start_id;
-    int* d_abd_fem_contact_start_id;
-    int* d_fem_abd_contact_start_id;
-    int* d_fem_fem_contact_start_id;
-    int* d_unique_key_number;
+    int* d_abd_abd_contact_start_id = nullptr;
+    int* d_abd_fem_contact_start_id = nullptr;
+    int* d_fem_abd_contact_start_id = nullptr;
+    int* d_fem_fem_contact_start_id = nullptr;
+    int* d_unique_key_number        = nullptr;
 
     void init_var()
     {

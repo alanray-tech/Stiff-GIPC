@@ -28,6 +28,8 @@
 #include <filesystem>
 #include <gipc/statistics.h>
 #include <gipc/utils/simple_scene_importer.h>
+#include <nlohmann/json.hpp>
+#include "align_harness.h"
 #include <Eigen/Geometry>
 #include <thrust/sort.h>
 #include <thrust/sequence.h>
@@ -1786,11 +1788,55 @@ void SpecialKey(GLint key, GLint x, GLint y)
 }
 
 
+static bool has_cli_arg(int argc, char** argv, const char* name)
+{
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], name) == 0) return true;
+    return false;
+}
+
 int main(int argc, char** argv)
 {
+    // Alignment harness modes: --DCD or --CCD bypass normal simulation
+    if (has_cli_arg(argc, argv, "--DCD")) {
+        Init_CUDA();
+        return run_dcd_harness(argc, argv);
+    }
+    if (has_cli_arg(argc, argv, "--CCD")) {
+        Init_CUDA();
+        return run_ccd_harness(argc, argv);
+    }
+
 #ifdef GIPC_HEADLESS
     // Headless mode: skip all GLUT/OpenGL, run simulation directly
     Init_CUDA();
+
+    // Parse --workspace for alignment auto-export
+    {
+        extern char g_align_workspace[512];
+        extern int  g_align_export_frame;
+        extern int  g_align_export_newton;
+        for (int i = 1; i < argc - 1; i++) {
+            if (strcmp(argv[i], "--workspace") == 0) {
+                strncpy(g_align_workspace, argv[i + 1], 511);
+                g_align_workspace[511] = '\0';
+                std::string cfg_path = std::string(g_align_workspace) + "/align_config.json";
+                std::ifstream ifs(cfg_path);
+                if (ifs.is_open()) {
+                    nlohmann::json j;
+                    ifs >> j;
+                    if (j.contains("export_frame")) g_align_export_frame = j["export_frame"].get<int>();
+                    if (j.contains("export_newton")) g_align_export_newton = j["export_newton"].get<int>();
+                    printf("[ALIGN] workspace=%s export_frame=%d export_newton=%d\n",
+                           g_align_workspace, g_align_export_frame, g_align_export_newton);
+                } else {
+                    printf("[ALIGN] WARNING: cannot open %s\n", cfg_path.c_str());
+                }
+                break;
+            }
+        }
+    }
+
     LoadSettings();
     ipc.build_gipc_system(d_tetMesh);
     initScene();
