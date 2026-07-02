@@ -1135,12 +1135,63 @@ void setMAS_partition()
     }
 }
 
+void set_case_bunny()
+{
+    gipc::SimpleSceneImporter importer;
+    linear_system_buff_scale = 1.0;
+
+    Eigen::Matrix4d transform = Eigen::Matrix4d::Identity();
+    transform.block<3, 1>(0, 3) = Eigen::Vector3d(0, 0.5, 0);
+
+    importer.load_geometry(tetMesh,
+                           3,
+                           gipc::BodyType::FEM,
+                           transform,
+                           1e5,
+                           assets_dir + "tetMesh/bunny.msh",
+                           ipc.pcg_data.P_type);
+}
+
+void set_case_link()
+{
+    gipc::SimpleSceneImporter importer;
+    linear_system_buff_scale = 1.0;
+
+    Eigen::Matrix4d transform = Eigen::Matrix4d::Identity();
+    transform.block<3, 1>(0, 3) = Eigen::Vector3d(0, 18.0, 0);
+
+    importer.load_geometry(tetMesh,
+                           3,
+                           gipc::BodyType::FEM,
+                           transform,
+                           1e5,
+                           assets_dir + "tetMesh/wrecking-ball-mesh/wrecking-ball/link.obj_.msh",
+                           ipc.pcg_data.P_type);
+}
+
+void set_case_ball()
+{
+    gipc::SimpleSceneImporter importer;
+    linear_system_buff_scale = 1.0;
+
+    Eigen::Matrix4d transform = Eigen::Matrix4d::Identity();
+    transform.block<3, 1>(0, 3) = Eigen::Vector3d(0, 5.0, 0);
+
+    importer.load_geometry(tetMesh,
+                           3,
+                           gipc::BodyType::FEM,
+                           transform,
+                           1e5,
+                           assets_dir + "tetMesh/wrecking-ball-mesh/wrecking-ball/ball.obj_.msh",
+                           ipc.pcg_data.P_type);
+}
+
 void initScene()
 {
     std::filesystem::exists(metis_dir) || std::filesystem::create_directory(metis_dir);
     ipc.pcg_data.P_type = 1;
 
-    int scene_no = 7;
+    int scene_no = 8;  // bunny freefall: single FEM tet mesh (for MAS export)
     //!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
     //!!!!!!!!!!!!!!!!ABD must be loaded before FEM!!!!!!!!!!!!!!!!!!
     //!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -1166,6 +1217,15 @@ void initScene()
             break;
         case 7:  // two_links alignment
             set_case7();
+            break;
+        case 8:  // bunny freefall (MAS export)
+            set_case_bunny();
+            break;
+        case 9:  // link freefall (MAS export)
+            set_case_link();
+            break;
+        case 10:  // ball freefall (MAS export)
+            set_case_ball();
             break;
     }
 
@@ -1371,6 +1431,14 @@ void initScene()
                                   cudaMemcpyHostToDevice));
 
         ipc.pcg_data.MP.initPreconditioner_Matrix();
+
+        // MAS align export: init-time hierarchy data
+        align_export_mas_init("Output/mas-align",
+                              ipc.pcg_data.MP,
+                              ipc.pcg_data.MP.d_partId_map_real,
+                              ipc.pcg_data.MP.d_real_map_partId,
+                              ipc.vertexNum - tetMesh.abd_vertexOffset,
+                              tetMesh.part_offset * BANKSIZE);
     }
 
     CUDA_SAFE_CALL(cudaMemcpy(d_tetMesh.rest_vertexes,

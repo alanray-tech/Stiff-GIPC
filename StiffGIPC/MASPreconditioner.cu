@@ -2284,6 +2284,7 @@ void MASPreconditioner::initPreconditioner_Neighbor(int vertNum,
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_levelSize, (levelnum + 1) * sizeof(int2)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_goingNext,
                               vertNum * levelnum * sizeof(unsigned int)));
+    CUDA_SAFE_CALL(cudaMemset(d_goingNext, 0xFF, vertNum * levelnum * sizeof(unsigned int)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_prefixOriginal, vertNum * sizeof(unsigned int)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_nextPrefix, vertNum * sizeof(unsigned int)));
     CUDA_SAFE_CALL(cudaMalloc((void**)&d_nextPrefixSum, vertNum * sizeof(unsigned int)));

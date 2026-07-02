@@ -682,3 +682,249 @@ void align_export_surface_data(const char* workspace_dir,
 
     printf("[ALIGN-EXPORT] Done\n");
 }
+
+// ============================================================================
+// MAS preconditioner data export
+// ============================================================================
+
+#include "MASPreconditioner.cuh"
+#include "eigen_data.h"
+
+#ifndef MAS_SYM_BLOCK_COUNT
+#define MAS_SYM_BLOCK_COUNT (BANKSIZE * (BANKSIZE + 1) / 2)
+#endif
+
+void align_export_mas_init(const char*             workspace_dir,
+                           const MASPreconditioner& mp,
+                           const int*              d_part_to_real,
+                           const int*              d_real_to_part,
+                           int                     n_fem_verts,
+                           int                     part_map_size)
+{
+    std::string ws(workspace_dir);
+    MKDIR(ws.c_str());
+
+    printf("[MAS-EXPORT] Init: n_fem_verts=%d, part_map_size=%d, "
+           "totalNodes=%d, totalMapNodes=%d, levelnum=%d, totalNumberClusters=%d\n",
+           n_fem_verts, part_map_size,
+           mp.totalNodes, mp.totalMapNodes, mp.levelnum, mp.totalNumberClusters);
+
+    // part_to_real
+    {
+        std::vector<int32_t> h(part_map_size);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), d_part_to_real,
+                                  part_map_size * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        npy_write_int32((ws + "/part_to_real.npy").c_str(), {part_map_size}, h.data());
+    }
+
+    // real_to_part
+    {
+        std::vector<int32_t> h(n_fem_verts);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), d_real_to_part,
+                                  n_fem_verts * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        npy_write_int32((ws + "/real_to_part.npy").c_str(), {n_fem_verts}, h.data());
+    }
+
+    // neighbor_list_init
+    {
+        std::vector<uint32_t> h(mp.neighborListSize);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), mp.d_neighborListInit,
+                                  mp.neighborListSize * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        npy_write_uint32((ws + "/neighbor_list.npy").c_str(), {mp.neighborListSize}, h.data());
+    }
+
+    // neighbor_start
+    {
+        std::vector<uint32_t> h(n_fem_verts);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), mp.d_neighborStart,
+                                  n_fem_verts * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        npy_write_uint32((ws + "/neighbor_start.npy").c_str(), {n_fem_verts}, h.data());
+    }
+
+    // neighbor_count_init
+    {
+        std::vector<uint32_t> h(n_fem_verts);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), mp.d_neighborNumInit,
+                                  n_fem_verts * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        npy_write_uint32((ws + "/neighbor_count.npy").c_str(), {n_fem_verts}, h.data());
+    }
+
+    // coarsen_map (going_next)
+    int coarsen_map_size = mp.totalNodes * mp.levelnum;
+    {
+        std::vector<int32_t> h(coarsen_map_size);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), mp.d_goingNext,
+                                  coarsen_map_size * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        npy_write_int32((ws + "/coarsen_map.npy").c_str(), {coarsen_map_size}, h.data());
+    }
+
+    // level_tables (coarse_table)
+    {
+        std::vector<__GEIGEN__::itable> h(mp.totalNodes);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), mp.d_coarseTable,
+                                  mp.totalNodes * sizeof(__GEIGEN__::itable), cudaMemcpyDeviceToHost));
+        // Flatten to (n_fem_verts, MAX_LEVELS) int32
+        int max_levels = 6;
+        std::vector<int32_t> flat(mp.totalNodes * max_levels, 0);
+        for (int i = 0; i < mp.totalNodes; i++)
+            for (int l = 0; l < max_levels; l++)
+                flat[i * max_levels + l] = h[i].index[l];
+        npy_write_int32((ws + "/level_tables.npy").c_str(),
+                        {mp.totalNodes, max_levels}, flat.data());
+    }
+
+    // Scalar metadata
+    {
+        int32_t n_levels = mp.levelnum;
+        npy_write_int32((ws + "/n_levels.npy").c_str(), {1}, &n_levels);
+
+        int32_t n_clusters = mp.totalNumberClusters;
+        npy_write_int32((ws + "/n_clusters.npy").c_str(), {1}, &n_clusters);
+
+        int32_t total_nodes = mp.totalNodes;
+        npy_write_int32((ws + "/total_nodes.npy").c_str(), {1}, &total_nodes);
+
+        int32_t total_map_nodes = mp.totalMapNodes;
+        npy_write_int32((ws + "/total_map_nodes.npy").c_str(), {1}, &total_map_nodes);
+    }
+
+    // connect_masks (fine level, after init hierarchy build)
+    {
+        std::vector<uint32_t> h(n_fem_verts);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), mp.d_fineConnectMask,
+                                  n_fem_verts * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        npy_write_uint32((ws + "/connect_masks.npy").c_str(), {n_fem_verts}, h.data());
+    }
+
+    // component_counts (prefix_original)
+    {
+        int n_warps = (part_map_size + BANKSIZE - 1) / BANKSIZE;
+        std::vector<int32_t> h(n_warps);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), mp.d_prefixOriginal,
+                                  n_warps * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        npy_write_int32((ws + "/component_counts.npy").c_str(), {n_warps}, h.data());
+    }
+
+    printf("[MAS-EXPORT] Init export complete: %s\n", ws.c_str());
+}
+
+void align_export_mas_newton(const char*             workspace_dir,
+                             int                     frame,
+                             int                     newton,
+                             const MASPreconditioner& mp,
+                             const void*             d_bcoo_val_raw,
+                             const int*              d_bcoo_row,
+                             const int*              d_bcoo_col,
+                             int                     bcoo_nnz,
+                             int                     dof_offset)
+{
+    std::string ws(workspace_dir);
+    char suffix[64];
+    snprintf(suffix, sizeof(suffix), ".f%d.n%d", frame, newton);
+
+    printf("[MAS-EXPORT] f%d.n%d: bcoo_nnz=%d, dof_offset=%d, "
+           "totalNumberClusters=%d\n",
+           frame, newton, bcoo_nnz, dof_offset, mp.totalNumberClusters);
+
+    // BCOO row/col/val
+    {
+        std::vector<int32_t> h_row(bcoo_nnz);
+        CUDA_SAFE_CALL(cudaMemcpy(h_row.data(), d_bcoo_row,
+                                  bcoo_nnz * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        npy_write_int32((ws + "/bcoo_row" + suffix + ".npy").c_str(),
+                        {bcoo_nnz}, h_row.data());
+    }
+    {
+        std::vector<int32_t> h_col(bcoo_nnz);
+        CUDA_SAFE_CALL(cudaMemcpy(h_col.data(), d_bcoo_col,
+                                  bcoo_nnz * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        npy_write_int32((ws + "/bcoo_col" + suffix + ".npy").c_str(),
+                        {bcoo_nnz}, h_col.data());
+    }
+    {
+        std::vector<double> h_val(bcoo_nnz * 9);
+        CUDA_SAFE_CALL(cudaMemcpy(h_val.data(), d_bcoo_val_raw,
+                                  bcoo_nnz * 9 * sizeof(double), cudaMemcpyDeviceToHost));
+        for (int k = 0; k < bcoo_nnz; k++)
+            Eigen::Map<Eigen::Matrix3d>(&h_val[k * 9]).transposeInPlace();
+        npy_write_float64((ws + "/bcoo_val" + suffix + ".npy").c_str(),
+                          {bcoo_nnz, 3, 3}, h_val.data());
+    }
+
+    // dof_offset
+    {
+        int32_t off = dof_offset;
+        npy_write_int32((ws + "/dof_offset" + suffix + ".npy").c_str(), {1}, &off);
+    }
+
+    // cluster_hessians (before invert) — exported as row-major 3x3 blocks
+    {
+        int num_blocks = mp.totalNumberClusters / BANKSIZE;
+        int total_elems = num_blocks * MAS_SYM_BLOCK_COUNT * 9;
+        std::vector<double> h(total_elems);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), mp.d_inverseMatMas,
+                                  num_blocks * sizeof(__GEIGEN__::MasMatrixSymT), cudaMemcpyDeviceToHost));
+        int total_blocks = num_blocks * MAS_SYM_BLOCK_COUNT;
+        for (int k = 0; k < total_blocks; k++)
+            Eigen::Map<Eigen::Matrix3d>(&h[k * 9]).transposeInPlace();
+        npy_write_float64((ws + "/cluster_hessians" + suffix + ".npy").c_str(),
+                          {num_blocks, MAS_SYM_BLOCK_COUNT, 9}, h.data());
+    }
+
+    // cluster_inverses (after invert) — exported as row-major 3x3 blocks
+    {
+        int num_blocks = mp.totalNumberClusters / BANKSIZE;
+        int total_elems = num_blocks * MAS_SYM_BLOCK_COUNT * 9;
+        std::vector<float> h(total_elems);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), mp.d_precondMatMas,
+                                  num_blocks * sizeof(__GEIGEN__::MasMatrixSymf), cudaMemcpyDeviceToHost));
+        int total_blocks = num_blocks * MAS_SYM_BLOCK_COUNT;
+        for (int k = 0; k < total_blocks; k++)
+            Eigen::Map<Eigen::Matrix3f>(&h[k * 9]).transposeInPlace();
+        npy_write(
+            (ws + "/cluster_inverses" + suffix + ".npy").c_str(),
+            "<f4", {num_blocks, MAS_SYM_BLOCK_COUNT, 9}, h.data(), sizeof(float));
+    }
+
+    // n_clusters (may differ per Newton due to collision connections)
+    {
+        int32_t nc = mp.totalNumberClusters;
+        npy_write_int32((ws + "/n_clusters" + suffix + ".npy").c_str(), {1}, &nc);
+    }
+
+    printf("[MAS-EXPORT] f%d.n%d export complete\n", frame, newton);
+}
+
+void align_export_mas_apply(const char*    workspace_dir,
+                            int            frame,
+                            int            newton,
+                            int            pcg,
+                            const double3* d_R,
+                            const double3* d_Z,
+                            int            n_fem_verts)
+{
+    std::string ws(workspace_dir);
+    char suffix[64];
+    snprintf(suffix, sizeof(suffix), ".f%d.n%d.pcg%d", frame, newton, pcg);
+
+    // Residual R
+    {
+        std::vector<double> h(n_fem_verts * 3);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), d_R,
+                                  n_fem_verts * 3 * sizeof(double), cudaMemcpyDeviceToHost));
+        npy_write_float64((ws + "/residual_R" + suffix + ".npy").c_str(),
+                          {n_fem_verts, 3}, h.data());
+    }
+
+    // Output Z
+    {
+        std::vector<double> h(n_fem_verts * 3);
+        CUDA_SAFE_CALL(cudaMemcpy(h.data(), d_Z,
+                                  n_fem_verts * 3 * sizeof(double), cudaMemcpyDeviceToHost));
+        npy_write_float64((ws + "/output_Z" + suffix + ".npy").c_str(),
+                          {n_fem_verts, 3}, h.data());
+    }
+
+    printf("[MAS-EXPORT] Apply f%d.n%d.pcg%d export complete\n", frame, newton, pcg);
+}
+

@@ -6,6 +6,8 @@
 // Copyright (c) 2024 Kemeng Huang. All rights reserved.
 //
 
+#pragma once
+
 #include "device_fem_data.cuh"
 #include "eigen_data.h"
 #include <muda/ext/linear_system/bcoo_matrix_view.h>
@@ -13,12 +15,20 @@
 
 class MASPreconditioner
 {
+    friend void align_export_mas_init(const char*, const MASPreconditioner&,
+                                      const int*, const int*, int, int);
+    friend void align_export_mas_newton(const char*, int, int, const MASPreconditioner&,
+                                        const void*, const int*, const int*, int, int);
 
+    int collision_node_Offset;
+
+  public:
     int totalNodes;
     int totalMapNodes;
     int levelnum;
-    int collision_node_Offset;
     int totalNumberClusters;
+
+  private:
     //int bankSize;
     int2  h_clevelSize;
     int4* _collisonPairs;
